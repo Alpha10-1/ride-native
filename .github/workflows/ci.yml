@@ -32,7 +32,10 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-      - run: deno check supabase/functions/*/index.ts
+      # The repo-root package.json would otherwise make Deno look for npm:
+      # imports in node_modules; resolve them from the registry instead,
+      # like the Supabase edge runtime does.
+      - run: deno check --node-modules-dir=none supabase/functions/*/index.ts
 
   push-routing:
     name: Push routing SQL tests
