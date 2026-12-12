@@ -87,31 +87,17 @@ Deno.serve(async (req: Request) => {
         return new Response(JSON.stringify({ skipped: "not a recognized payment purpose" }), { status: 200 });
       }
 
-      const { data: paymentRow, error: paymentFetchError } = await adminClient
-        .from("driver_subscription_payments")
-        .select("*")
-        .eq("paystack_reference", reference)
-        .maybeSingle();
-
-      if (paymentFetchError) {
-        return new Response(JSON.stringify({ error: paymentFetchError.message }), { status: 500 });
+      // Idempotency: Paystack can and does retry webhook delivery, and
+      // paystack-charge-recurring settles the same reference synchronously.
+      // Only whoever claims the row may count the billing cycle, so it is
+      // never counted twice or the period pushed forward twice.
+      const claim = await claimPayment(adminClient, "driver_subscription_payments", reference, {
+        paystack_transaction_id: String(data.id),
+      });
+      if (claim.error) {
+        return new Response(JSON.stringify({ error: claim.error.message }), { status: 500 });
       }
-
-      // Idempotency: Paystack can and does retry webhook delivery. If this
-      // reference is already marked success, don't double-count the
-      // billing cycle or push the period forward twice.
-      if (paymentRow?.status === "success") {
-        return new Response(JSON.stringify({ ok: true, already_processed: true }), { status: 200 });
-      }
-
-      await adminClient
-        .from("driver_subscription_payments")
-        .update({
-          status: "success",
-          paystack_transaction_id: String(data.id),
-          paid_at: new Date().toISOString(),
-        })
-        .eq("paystack_reference", reference);
+      if (!claim.row) return notClaimedResponse();
 
       const { data: existingSub } = await adminClient
         .from("driver_subscriptions")
@@ -126,7 +112,7 @@ Deno.serve(async (req: Request) => {
 
       const authorization = data.authorization ?? {};
 
-      await adminClient.from("driver_subscriptions").upsert(
+      const { error: subError } = await adminClient.from("driver_subscriptions").upsert(
         {
           driver_id: driverId,
           status: "active",
@@ -142,6 +128,11 @@ Deno.serve(async (req: Request) => {
         },
         { onConflict: "driver_id" }
       );
+      if (subError) {
+        console.error("paystack-webhook: activating subscription failed", subError);
+        await releaseClaim(adminClient, "driver_subscription_payments", reference);
+        return new Response(JSON.stringify({ error: subError.message }), { status: 500 });
+      }
 
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
@@ -220,6 +211,54 @@ Deno.serve(async (req: Request) => {
   }
 });
 
+// Atomically marks a payment row as paid. This is the idempotency guard for
+// every charge.success handler: a single UPDATE ... WHERE status <> success
+// means that when Paystack delivers the same event twice at the same time
+// (or a synchronous charge path settles it concurrently), exactly one caller
+// gets the row back and applies the side effects (wallet credit, billing
+// cycle, etc.). A separate "read status, then update" check let two
+// concurrent deliveries both see "pending" and both credit the wallet.
+//
+// Returns row = null when nothing was claimed: either it was already
+// processed, or no row exists for this reference. Every flow inserts its
+// payment row before sending the customer to Paystack, so a missing row is
+// a payment this system didn't create and isn't acted on.
+async function claimPayment(
+  adminClient: any,
+  table: string,
+  reference: string,
+  fields: Record<string, unknown>,
+  opts: { claimable?: string[]; paidAtColumn?: string } = {}
+): Promise<{ row: any; error: any }> {
+  const { claimable = ["pending", "failed"], paidAtColumn = "paid_at" } = opts;
+  const { data, error } = await adminClient
+    .from(table)
+    .update({ ...fields, status: "success", [paidAtColumn]: new Date().toISOString() })
+    .eq("paystack_reference", reference)
+    .in("status", claimable)
+    .select()
+    .maybeSingle();
+  return { row: data, error };
+}
+
+// Undoes a claim when the side effects that should follow it failed, so
+// Paystack's retry (we return 500) can claim and apply them again.
+async function releaseClaim(adminClient: any, table: string, reference: string): Promise<void> {
+  const { error } = await adminClient
+    .from(table)
+    .update({ status: "pending" })
+    .eq("paystack_reference", reference)
+    .eq("status", "success");
+  if (error) console.error(`paystack-webhook: couldn't release claim on ${table} ${reference}`, error);
+}
+
+function notClaimedResponse(): Response {
+  return new Response(
+    JSON.stringify({ ok: true, already_processed: true, note: "already processed or unknown reference" }),
+    { status: 200 }
+  );
+}
+
 // Saves/promotes a card as the rider's default for one-tap future charges,
 // but only if Paystack marked the authorization reusable — a non-reusable
 // instrument (e.g. certain digital-wallet channels) can't be charged again
@@ -261,41 +300,28 @@ async function handleWalletTopupSuccess(adminClient: any, data: any): Promise<Re
     return new Response(JSON.stringify({ skipped: "wallet_topup event missing rider_id" }), { status: 200 });
   }
 
-  const { data: paymentRow, error: fetchError } = await adminClient
-    .from("wallet_topup_payments")
-    .select("*")
-    .eq("paystack_reference", reference)
-    .maybeSingle();
-
-  if (fetchError) {
-    return new Response(JSON.stringify({ error: fetchError.message }), { status: 500 });
+  // Idempotency: claim first, credit second. Paystack can and does retry
+  // webhook delivery, sometimes concurrently — see claimPayment.
+  const claim = await claimPayment(adminClient, "wallet_topup_payments", reference, {
+    paystack_transaction_id: String(data.id),
+  });
+  if (claim.error) {
+    return new Response(JSON.stringify({ error: claim.error.message }), { status: 500 });
   }
+  if (!claim.row) return notClaimedResponse();
 
-  // Idempotency: Paystack can and does retry webhook delivery.
-  if (paymentRow?.status === "success") {
-    return new Response(JSON.stringify({ ok: true, already_processed: true }), { status: 200 });
-  }
-
-  const amountCents = paymentRow?.amount_cents ?? data.amount;
-
+  // Credit what this system asked Paystack to charge, for the rider the
+  // payment row belongs to.
   const { error: creditError } = await adminClient.rpc("credit_wallet_topup", {
-    rider_id_in: riderId,
-    amount_cents_in: amountCents,
+    rider_id_in: claim.row.rider_id ?? riderId,
+    amount_cents_in: claim.row.amount_cents,
     description_in: "Wallet top-up",
   });
   if (creditError) {
     console.error("paystack-webhook: credit_wallet_topup failed", creditError);
+    await releaseClaim(adminClient, "wallet_topup_payments", reference);
     return new Response(JSON.stringify({ error: creditError.message }), { status: 500 });
   }
-
-  await adminClient
-    .from("wallet_topup_payments")
-    .update({
-      status: "success",
-      paystack_transaction_id: String(data.id),
-      paid_at: new Date().toISOString(),
-    })
-    .eq("paystack_reference", reference);
 
   // Bug fix: this branch previously never saved the card at all, even
   // though a top-up is a real card charge same as any other — a rider
@@ -321,28 +347,19 @@ async function handleCardVerificationSuccess(adminClient: any, data: any): Promi
     return new Response(JSON.stringify({ skipped: "card_verification event missing rider_id" }), { status: 200 });
   }
 
-  const { data: verificationRow, error: fetchError } = await adminClient
-    .from("rider_card_verifications")
-    .select("*")
-    .eq("paystack_reference", reference)
-    .maybeSingle();
-
-  if (fetchError) {
-    return new Response(JSON.stringify({ error: fetchError.message }), { status: 500 });
+  // Idempotency: only the delivery that claims the row saves the card and
+  // requests the refund, so a concurrent retry can't refund twice.
+  const claim = await claimPayment(
+    adminClient,
+    "rider_card_verifications",
+    reference,
+    { paystack_transaction_id: data.id != null ? String(data.id) : null },
+    { claimable: ["pending", "failed", "released"], paidAtColumn: "verified_at" }
+  );
+  if (claim.error) {
+    return new Response(JSON.stringify({ error: claim.error.message }), { status: 500 });
   }
-  // Idempotency: Paystack can and does retry webhook delivery.
-  if (verificationRow?.status === "success" || verificationRow?.status === "refunded") {
-    return new Response(JSON.stringify({ ok: true, already_processed: true }), { status: 200 });
-  }
-
-  await adminClient
-    .from("rider_card_verifications")
-    .update({
-      status: "success",
-      paystack_transaction_id: data.id != null ? String(data.id) : null,
-      verified_at: new Date().toISOString(),
-    })
-    .eq("paystack_reference", reference);
+  if (!claim.row) return notClaimedResponse();
 
   await saveRiderCardIfReusable(adminClient, riderId, data.authorization ?? {});
 
@@ -390,34 +407,24 @@ async function handleRideCardPaymentSuccess(adminClient: any, data: any): Promis
     return new Response(JSON.stringify({ skipped: "ride_card_payment event missing ride_id/rider_id" }), { status: 200 });
   }
 
-  const { data: paymentRow, error: fetchError } = await adminClient
-    .from("ride_payments")
-    .select("*")
-    .eq("paystack_reference", reference)
-    .maybeSingle();
-
-  if (fetchError) {
-    return new Response(JSON.stringify({ error: fetchError.message }), { status: 500 });
+  const claim = await claimPayment(adminClient, "ride_payments", reference, {
+    paystack_transaction_id: String(data.id),
+  });
+  if (claim.error) {
+    return new Response(JSON.stringify({ error: claim.error.message }), { status: 500 });
   }
+  if (!claim.row) return notClaimedResponse();
 
-  if (paymentRow?.status === "success") {
-    return new Response(JSON.stringify({ ok: true, already_processed: true }), { status: 200 });
-  }
-
-  await adminClient
-    .from("ride_payments")
-    .update({
-      status: "success",
-      paystack_transaction_id: String(data.id),
-      paid_at: new Date().toISOString(),
-    })
-    .eq("paystack_reference", reference);
-
-  await adminClient
+  const { error: rideError } = await adminClient
     .from("rides")
     .update({ payment_status: "paid" })
     .eq("id", rideId)
     .eq("payment_reference", reference);
+  if (rideError) {
+    console.error("paystack-webhook: marking ride paid failed", rideError);
+    await releaseClaim(adminClient, "ride_payments", reference);
+    return new Response(JSON.stringify({ error: rideError.message }), { status: 500 });
+  }
 
   const authorization = data.authorization ?? {};
   await saveRiderCardIfReusable(adminClient, riderId, authorization);

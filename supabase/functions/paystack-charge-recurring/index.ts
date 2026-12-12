@@ -171,25 +171,34 @@ Deno.serve(async (req: Request) => {
         const periodEnd = new Date(periodStart);
         periodEnd.setMonth(periodEnd.getMonth() + 1);
 
-        await adminClient
+        // Claim the payment row atomically: paystack-webhook gets a
+        // charge.success for this same reference and may settle it first.
+        // Whoever flips it to success advances the billing cycle; the other
+        // leaves it alone, so the cycle is never counted twice.
+        const { data: claimed } = await adminClient
           .from("driver_subscription_payments")
           .update({
             status: "success",
             paystack_transaction_id: String(data.data.id),
             paid_at: new Date().toISOString(),
           })
-          .eq("paystack_reference", reference);
+          .eq("paystack_reference", reference)
+          .neq("status", "success")
+          .select("id")
+          .maybeSingle();
 
-        await adminClient
-          .from("driver_subscriptions")
-          .update({
-            status: "active",
-            billing_cycle_count: sub.billing_cycle_count + 1,
-            current_period_start: periodStart.toISOString(),
-            current_period_end: periodEnd.toISOString(),
-            grace_period_ends_at: null,
-          })
-          .eq("driver_id", sub.driver_id);
+        if (claimed) {
+          await adminClient
+            .from("driver_subscriptions")
+            .update({
+              status: "active",
+              billing_cycle_count: sub.billing_cycle_count + 1,
+              current_period_start: periodStart.toISOString(),
+              current_period_end: periodEnd.toISOString(),
+              grace_period_ends_at: null,
+            })
+            .eq("driver_id", sub.driver_id);
+        }
 
         results.charged++;
         await notifyDriver(
