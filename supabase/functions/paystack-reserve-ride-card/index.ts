@@ -62,9 +62,8 @@ Deno.serve(async (req: Request) => {
     const { data: ride, error: rideError } = await adminClient
       .from("rides")
       .select(
-        "id, rider_id, driver_id, status, payment_method, payment_status, " +
-        "estimated_fare_cents, rider_proposed_fare_cents, final_fare_cents, " +
-        "card_reservation_status"
+        // One literal (not "a, " + "b") so supabase-js can infer the row type.
+        "id, rider_id, driver_id, status, payment_method, payment_status, estimated_fare_cents, rider_proposed_fare_cents, final_fare_cents, card_reservation_status"
       )
       .eq("id", rideId)
       .maybeSingle();
