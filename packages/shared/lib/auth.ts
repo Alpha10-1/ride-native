@@ -296,9 +296,7 @@ export async function updatePreferences(payload: {
   return data;
 }
 
-// Permanently deletes the current user's account and all associated data
-// (profile, wallet, saved places, redeemed promotions cascade automatically
-// via foreign key constraints). This cannot be undone.
+// Sends a freshly signed-in user to the right first screen for this app.
 export async function redirectAfterAuth() {
   try {
     const profile = await getCurrentProfile();
@@ -343,6 +341,9 @@ export async function redirectAfterAuth() {
   }
 }
 
+// Permanently deletes the current user's account and all associated data
+// (profile, wallet, saved places, redeemed promotions cascade automatically
+// via foreign key constraints). This cannot be undone.
 export async function deleteAccount() {
   const { error } = await supabase.rpc("delete_own_account");
   if (error) throw error;
